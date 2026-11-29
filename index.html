@@ -469,7 +469,7 @@ body.printing .wrap,body.printing header.top,body.printing .fab,body.printing #o
     </div>
 
     <div class="gate-foot">
-      النظام يعمل بدون إنترنت &mdash; كل البيانات محفوظة على هذا الجهاز فقط.<br>
+      لوحة الإدارة مرتبطة بالسحابة &mdash; البيانات تُزامن مع صفحة السائق تلقائياً.<br>
       <b>وزارة الكهرباء والطاقة الشركة المصرية لنقل الكهرباء</b> &middot; تصميم وإشراف: مستر محمد عبد العال
     </div>
   </div>
@@ -691,7 +691,7 @@ body.printing .wrap,body.printing header.top,body.printing .fab,body.printing #o
   <div class="card">
     <h3><span class="ic">&#128666;</span> سجل السائقين
       <span class="spacer"></span>
-      <button class="btn xs p" onclick="Drivers.add()" id="btnAddDrv">&#10133; إضافة سائق</button>
+      <button class="btn xs p" onclick="Sec.withUnlock('drivers',()=>Drivers.add())" id="btnAddDrv">&#10133; إضافة سائق</button>
       <button class="btn xs gh" onclick="Tools.exportCSV('drivers')">&#8681; CSV</button></h3>
     <div class="grid g4 mb12" id="drvKpis"></div>
     <div class="tbl-wrap" id="tblDrivers"></div>
@@ -890,6 +890,356 @@ body.printing .wrap,body.printing header.top,body.printing .fab,body.printing #o
 </div><!-- /app -->
 
 <script>
+/* ==== 00-config.js ==== */
+/* =========================================================================
+   EETC SMART FLEET — WEB ADMIN CONFIG
+   Public Supabase project settings. The anon key is safe to ship in a browser;
+   all privileged writes go through admin_only SQL functions with a signed-in
+   admin JWT. NEVER put a service_role / secret key in this file.
+   ========================================================================= */
+window.EETC_CONFIG = window.EETC_CONFIG || {
+  SUPABASE_URL: "https://sdizclugupumioobjahi.supabase.co",
+  SUPABASE_ANON_KEY: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InNkaXpjbHVndXB1bWlvb2JqYWhpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU5Njc2ODQsImV4cCI6MjExMTU0MzY4NH0.6OO5wAatpIcrGnInrHlbel-c5BREc2PEJRXEKGghUlg",
+  ADMIN_EMAIL: "aslam10noor@gmail.com",
+  DRIVER_WEB_URL: "https://balallymotaheda.github.io/eetc-driver/"
+};
+
+/* ==== 00-cloud.js ==== */
+/* =========================================================================
+   EETC SMART FLEET — WEB ADMIN CLOUD BRIDGE
+   Connects the GitHub Pages admin dashboard to Supabase (same project as the
+   driver page). No secret keys live here: only the public anon key is used,
+   and every write is authorised by a signed-in admin JWT.
+
+   - sign in with the same admin credentials as the desktop app
+   - hydrate the whole UI from admin_load()
+   - push incremental changes with admin_sync(patch, deletes)
+   - poll for driver submissions so the dashboard stays in sync
+   ========================================================================= */
+/* global DB, UI */
+
+const WebCloud = (function () {
+  "use strict";
+
+  const CFG = window.EETC_CONFIG || {};
+  const TOKEN_KEY = "eetc_admin_supabase_session";
+  const COLLECTIONS = [
+    { key: "cars",       table: "cars" },
+    { key: "drivers",    table: "drivers" },
+    { key: "stations",   table: "stations" },
+    { key: "trips",      table: "trips" },
+    { key: "maintLog",   table: "maint_log" },
+    { key: "shopItems",  table: "shop_items" },
+    { key: "techs",      table: "techs" },
+    { key: "stocktakes", table: "stocktakes" },
+    { key: "audit",      table: "audit" },
+    { key: "transfers",  table: "transfers" }
+  ];
+
+  let token = null;
+  let ready = false;
+  let applying = false;
+  let pushing = false;
+  let listenerAdded = false;
+  let pushTimer = null, pollTimer = null, retryTimer = null;
+  let pushed = {}, pushedSettings = "", pushedSecurity = "", pushedMeta = "";
+  let lastServerSig = "";
+  let refreshFn = null;
+
+  const cfgOK = () => !!(CFG.SUPABASE_URL && CFG.SUPABASE_ANON_KEY);
+
+  function saveToken(d) {
+    if (!d || !d.access_token) throw new Error("empty_token");
+    token = {
+      access_token: d.access_token,
+      refresh_token: d.refresh_token || "",
+      expires_at: Math.floor(Date.now() / 1000) + Number(d.expires_in || 3600)
+    };
+    try { localStorage.setItem(TOKEN_KEY, JSON.stringify(token)); } catch (e) {}
+  }
+
+  function clearToken() {
+    token = null;
+    ready = false;
+    try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
+    setChip("auth");
+  }
+
+  async function access() {
+    if (!token) return null;
+    if (Math.floor(Date.now() / 1000) > (token.expires_at || 0) - 60) {
+      if (!token.refresh_token) { clearToken(); return null; }
+      try {
+        const d = await api("/auth/v1/token?grant_type=refresh_token", {
+          method: "POST", auth: false,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ refresh_token: token.refresh_token })
+        });
+        saveToken(d);
+      } catch (e) { clearToken(); return null; }
+    }
+    return token.access_token;
+  }
+
+  async function api(path, opts) {
+    const o = opts || {};
+    const headers = Object.assign({ apikey: CFG.SUPABASE_ANON_KEY }, o.headers || {});
+    if (o.auth !== false) {
+      const t = await access();
+      if (!t) throw new Error("unauthorised");
+      headers.Authorization = "Bearer " + t;
+    }
+    const res = await fetch(String(CFG.SUPABASE_URL).replace(/\/$/, "") + path,
+      Object.assign({}, o, { headers: headers }));
+    const txt = await res.text();
+    if (!res.ok) {
+      let msg = "";
+      try {
+        const j = JSON.parse(txt);
+        msg = j.msg || j.message || j.error_description || j.error || "";
+      } catch (e) {}
+      throw new Error(msg || ("HTTP " + res.status));
+    }
+    try { return JSON.parse(txt); } catch (e) { return null; }
+  }
+
+  function rpc(name, params) {
+    return api("/rest/v1/rpc/" + encodeURIComponent(name), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params || {})
+    });
+  }
+
+  function setChip(state) {
+    const el = document.getElementById("cloudChip");
+    if (!el) return;
+    const label = { idle: "…", syncing: "SYNCING", ok: "OK", error: "RETRY", offline: "OFFLINE", auth: "LOCKED" }[state] || state || "…";
+    el.innerHTML = "&#9729; CLOUD: " + label;
+    el.className = "chip " + (state === "ok" ? "ok" : (state === "error" || state === "offline" || state === "auth" ? "off" : "wa"));
+  }
+
+  function metaOf(S) {
+    return { seq: S.seq, sec: S.sec };
+  }
+
+  /* ---------------- hydrate from server ---------------- */
+  function applyServer(srv) {
+    const S = DB.S;
+    const code = S.sec && S.sec.code;
+
+    if (srv.settings && typeof srv.settings === "object") {
+      S.settings = Object.assign({}, S.settings, srv.settings);
+    }
+    const meta = srv.meta || {};
+    if (meta.seq != null) S.seq = meta.seq;
+    if (meta.sec && typeof meta.sec === "object") {
+      S.sec = Object.assign({}, S.sec || {}, meta.sec);
+    }
+    const sec = srv.security || {};
+    ["master", "admin", "driver"].forEach(k => {
+      if (sec[k] != null) S.sec[k] = sec[k];
+    });
+    if (code) S.sec.code = code;
+    S.sec.unlocked = false;
+
+    COLLECTIONS.forEach(c => {
+      if (Array.isArray(srv[c.key])) S[c.key] = srv[c.key].slice();
+    });
+
+    try { localStorage.setItem(DB.KEY, JSON.stringify(S)); } catch (e) {}
+
+    pushed = {};
+    COLLECTIONS.forEach(c => {
+      pushed[c.key] = new Map();
+      (S[c.key] || []).forEach(r => { if (r && r.id) pushed[c.key].set(r.id, JSON.stringify(r)); });
+    });
+    pushedSettings = JSON.stringify(S.settings || {});
+    pushedSecurity = JSON.stringify(S.sec || {});
+    pushedMeta = JSON.stringify(metaOf(S));
+    ready = true;
+
+    if (refreshFn) { try { refreshFn(); } catch (e) {} }
+  }
+
+  async function hydrate() {
+    const srv = await rpc("admin_load", {});
+    applying = true;
+    try { applyServer(srv || {}); }
+    finally { applying = false; }
+    lastServerSig = serverSig(srv || {});
+    setChip("ok");
+    schedulePush(300);
+    startPolling();
+    return srv;
+  }
+
+  function serverSig(srv) {
+    return JSON.stringify({
+      s: srv.settings || null, m: srv.meta || null, sec: srv.security || null,
+      c: COLLECTIONS.map(c => srv[c.key] || [])
+    });
+  }
+
+  /* ---------------- incremental push ---------------- */
+  function collect() {
+    const patch = {}, deletes = {};
+    COLLECTIONS.forEach(c => {
+      const arr = Array.isArray(DB.S[c.key]) ? DB.S[c.key] : [];
+      const map = pushed[c.key] || new Map();
+      const seen = new Set(), rows = [];
+      arr.forEach(r => {
+        if (!r || !r.id) return;
+        seen.add(r.id);
+        if (map.get(r.id) !== JSON.stringify(r)) rows.push(r);
+      });
+      const gone = [];
+      map.forEach((_v, id) => { if (!seen.has(id)) gone.push(id); });
+      if (rows.length) patch[c.key] = rows;
+      if (gone.length) deletes[c.key] = gone;
+    });
+
+    const s = JSON.stringify(DB.S.settings || {});
+    if (s !== pushedSettings) patch.settings = DB.S.settings || {};
+    const sec = JSON.stringify(DB.S.sec || {});
+    if (sec !== pushedSecurity) patch.security = DB.S.sec || {};
+    const meta = JSON.stringify(metaOf(DB.S));
+    if (meta !== pushedMeta) patch.meta = metaOf(DB.S);
+    return { patch: patch, deletes: deletes };
+  }
+
+  function hasChanges() {
+    if (!ready) return false;
+    const c = collect();
+    return Object.keys(c.patch).length > 0 || Object.keys(c.deletes).length > 0;
+  }
+
+  function schedulePush(delay) {
+    if (!ready || applying) return;
+    clearTimeout(pushTimer);
+    pushTimer = setTimeout(() => { pushNow(); }, delay == null ? 900 : delay);
+  }
+
+  async function pushNow() {
+    if (!ready || applying) return;
+    if (pushing) { schedulePush(1200); return; }
+    const c = collect();
+    if (!Object.keys(c.patch).length && !Object.keys(c.deletes).length) { setChip("ok"); return; }
+
+    pushing = true;
+    setChip("syncing");
+    try {
+      await rpc("admin_sync", { p_patch: c.patch, p_deletes: c.deletes });
+      Object.keys(c.patch).forEach(k => {
+        if (!Array.isArray(c.patch[k])) return;
+        if (!pushed[k]) pushed[k] = new Map();
+        c.patch[k].forEach(r => { if (r && r.id) pushed[k].set(r.id, JSON.stringify(r)); });
+      });
+      Object.keys(c.deletes).forEach(k => {
+        (c.deletes[k] || []).forEach(id => { if (pushed[k]) pushed[k].delete(id); });
+      });
+      if (c.patch.settings) pushedSettings = JSON.stringify(c.patch.settings);
+      if (c.patch.security) pushedSecurity = JSON.stringify(c.patch.security);
+      if (c.patch.meta) pushedMeta = JSON.stringify(c.patch.meta);
+      clearTimeout(retryTimer);
+      setChip("ok");
+    } catch (e) {
+      console.error("EETC cloud sync failed", e);
+      setChip("error");
+      if (/unauthorised|401|403|jwt|expired|invalid/i.test(String(e && e.message || e))) {
+        clearToken();
+        UI.toast("انتهت الجلسة السحابية — سجّل الدخول مرة أخرى", "err", 8000);
+      } else {
+        UI.toast("تعذّر مزامنة التغييرات مع السيرفر — ستُعاد المحاولة تلقائياً", "err", 6000);
+        clearTimeout(retryTimer);
+        retryTimer = setTimeout(() => { pushNow(); }, 6000);
+      }
+    } finally { pushing = false; }
+  }
+
+  /* ---------------- polling: pick up driver submissions ---------------- */
+  function startPolling() {
+    clearInterval(pollTimer);
+    pollTimer = setInterval(async () => {
+      if (!ready || pushing || hasChanges()) return;
+      try {
+        const srv = await rpc("admin_load", {});
+        const sig = serverSig(srv || {});
+        if (sig !== lastServerSig) {
+          lastServerSig = sig;
+          applying = true;
+          try { applyServer(srv || {}); } finally { applying = false; }
+          setChip("ok");
+        }
+      } catch (e) { setChip("error"); }
+    }, 12000);
+  }
+
+  function stopPolling() { clearInterval(pollTimer); }
+
+  /* ---------------- public ---------------- */
+  function init() {
+    if (!cfgOK()) { setChip("offline"); return false; }
+    try { token = JSON.parse(localStorage.getItem(TOKEN_KEY) || "null"); } catch (e) { token = null; }
+    if (!listenerAdded && typeof DB !== "undefined" && DB.on) {
+      DB.on(() => { if (ready && !applying) schedulePush(); });
+      listenerAdded = true;
+    }
+    setChip(token ? "idle" : "auth");
+    return true;
+  }
+
+  async function signIn(username, password) {
+    if (!cfgOK()) throw new Error("cloud_not_configured");
+    const raw = String(username || "").trim();
+    const email = raw.indexOf("@") >= 0 ? raw : (CFG.ADMIN_EMAIL || "aslam10noor@gmail.com");
+    const d = await api("/auth/v1/token?grant_type=password", {
+      method: "POST", auth: false,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: email, password: password })
+    });
+    saveToken(d);
+    const who = await rpc("admin_whoami", {});
+    if (!who || !who.is_admin) { clearToken(); throw new Error("not_admin"); }
+    await hydrate();
+    return who;
+  }
+
+  async function resume() {
+    if (!init()) return false;
+    if (!token) return false;
+    if (!(await access())) return false;
+    try {
+      const who = await rpc("admin_whoami", {});
+      if (!who || !who.is_admin) { clearToken(); return false; }
+    } catch (e) { return false; }
+    await hydrate();
+    return true;
+  }
+
+  function signOut() {
+    clearTimeout(pushTimer);
+    clearTimeout(retryTimer);
+    stopPolling();
+    clearToken();
+    ready = false;
+    setChip("auth");
+  }
+
+  function onApplied(fn) { refreshFn = fn; }
+
+  return {
+    init, signIn, resume, signOut, hydrate, pushNow, schedulePush, onApplied,
+    get ready() { return ready; },
+    get signedIn() { return !!token; },
+    get email() { return CFG.ADMIN_EMAIL || "aslam10noor@gmail.com"; }
+  };
+})();
+
+/* top-level `const` is a lexical global, not a window property — expose it
+   so the inline boot/login code can detect the cloud bridge. */
+window.WebCloud = WebCloud;
+
 /* ==== jsQR.js ==== */
 (function webpackUniversalModuleDefinition(root, factory) {
 	if(typeof exports === 'object' && typeof module === 'object')
@@ -13506,8 +13856,8 @@ const DB = (function () {
    ========================================================================= */
 const Net = (function () {
   let ok = navigator.onLine, last = Date.now(), pending = 0;
-  window.addEventListener("online",  () => { ok = true;  UI.sysline(); UI.toast("عاد الاتصال &mdash; تمت مزامنة السجلات السحابية", "ok"); });
-  window.addEventListener("offline", () => { ok = false; UI.sysline(); UI.toast("وضع عدم الاتصال: النظام يعمل بكامل طاقته (Offline-First)", "warn", 5000); });
+  window.addEventListener("online",  () => { ok = true;  UI.sysline(); if (window.WebCloud) WebCloud.pushNow(); UI.toast("عاد الاتصال &mdash; جارٍ مزامنة السجلات مع السيرفر", "ok"); });
+  window.addEventListener("offline", () => { ok = false; UI.sysline(); UI.toast("وضع عدم الاتصال: تُحفظ التغييرات محلياً وتُزامن تلقائياً عند عودة الاتصال", "warn", 5000); });
   function flash() { last = Date.now(); pending++; setTimeout(() => { UI.sysline(); }, 400); }
   return { get ok() { return ok; }, get last() { return last; }, get pending() { return pending; }, flash,
            state: () => (ok ? "ONLINE" : "OFFLINE") };
@@ -13569,6 +13919,7 @@ const UI = (function () {
       '<span class="chip ' + (S.sec.unlocked ? "am" : "") + '">&#128274; ' + (S.sec.unlocked ? "UNLOCKED" : "SECURE") + "</span>",
       '<span class="chip">&#128190; LOCAL: ' + FMT.n(JSON.stringify(S).length / 1024, 0) + " KB</span>",
       '<span class="chip wa">&#128172; SYNC: ' + (Net.ok ? "OK" : "QUEUE") + "</span>",
+      '<span class="chip wa" id="cloudChip">&#9729; CLOUD: ' + (window.WebCloud && WebCloud.signedIn ? "OK" : "LOCKED") + "</span>",
       '<span class="chip">&#9881; PRINT: ACTIVE</span>'
     ];
     $("#sysline").innerHTML = boxes.join("");
@@ -15767,7 +16118,7 @@ const Login = (function () {
   const SKEY = "eetc_fleet_session";
   const USER = "admin", PASS = "ananooraslam123";
   const DRIVER_VIEWS = ["scan", "trip"];
-  let tries = 0, lastFocus = null;
+  let tries = 0, lastFocus = null, busy = false;
 
   function sess() { try { return JSON.parse(sessionStorage.getItem(SKEY) || "null"); } catch (e) { return null; } }
   function put(r) { try { sessionStorage.setItem(SKEY, JSON.stringify(r)); } catch (e) {} }
@@ -15826,7 +16177,7 @@ const Login = (function () {
       '<div class="hint mb12">' + esc(S.settings.company) + " &mdash; تحويل استراتيجي من الإدارة الورقية إلى مركز القيادة الرقمي.</div>" +
       '<div class="al cy"><span class="ic">&#9678;</span><div class="tx"><b>كيف تعمل المنظومة؟</b><small>1) يطبع المسؤول ملصق QR على كل سيارة (صفحة المركبات ← ملصقات QR).<br>2) السائق يفتح صفحة السائق المنفصلة ويدخل برقم الهاتف المسجّل لدى الإدارة، ثم يسجّل بيانات المأمورية (يمكنه أيضاً مسح كود المركبة).<br>3) يفتح النظام نافذة المأمورية تلقائياً بالسيارة والسائق وخط السير.<br>4) يعبّئ السائق الوجهة وعدّادَي المسافة والبنزين، والتاريخ والوقت يُضبطان آلياً.<br>5) يفتح التطبيق الكاميرا لتصوير العدادات، ثم يحفظ الحركة.<br>6) القفل الرياضي يرفض أي قراءة أقل من القراءة المسجّلة.</small></div></div>' +
       '<div class="al am"><span class="ic">&#128274;</span><div class="tx"><b>قفل المشرف: <span class="mono">admin</span></b><small>حساب المشرف يُسجَّل في سجل التدقيق الأمني. القفل الداخلي بكود <span class="mono">2025</span> يظل كما هو لحماية الأسعار والسائقين وأوامر الشغل والتراخيص.</small></div></div>' +
-      '<div class="al ok"><span class="ic">&#128190;</span><div class="tx"><b>Offline-First</b><small>كل شيء محفوظ محلياً في ذاكرة الجهاز ويعمل بدون إنترنت. صدّر نسخة احتياطية دورياً من صفحة الأدوات.</small></div></div>' +
+      '<div class="al ok"><span class="ic">&#9729;</span><div class="tx"><b>Cloud-Connected</b><small>لوحة الإدارة مرتبطة بقاعدة البيانات السحابية: أي مركب أو سائق تُضيفه يظهر فوراً في صفحة السائق. تُحفظ التغييرات محلياً أيضاً وتُزامن تلقائياً.</small></div></div>' +
       '<div class="btnrow"><button class="btn p" onclick="Tools.wipeDemo()">&#128465; تصفير السجلات والبدء من جديد</button>' +
       '<button class="btn gh" onclick="UI.close()">استكشاف المنظومة</button></div>' +
       "</div>", { wide: true }), 600);
@@ -15854,6 +16205,7 @@ const Login = (function () {
   function logout() {
     const s = sess();
     drop();
+    if (window.WebCloud) WebCloud.signOut();
     document.body.dataset.role = "";
     UI.setRole(null);
     gate(true);
@@ -15864,18 +16216,43 @@ const Login = (function () {
     setTimeout(() => { const c = $("#gUser"); if (c) c.focus(); }, 80);
   }
 
-  /* ---------------- admin credentials ---------------- */
-  function signIn() {
-    const u = ($("#gUser").value || "").trim();
-    const p = $("#gPass").value || "";
+  /* ---------------- admin credentials (Supabase Auth) ---------------- */
+  function cloudErr(e) {
+    const m = String((e && e.message) || e || "");
+    if (/not_admin/i.test(m)) return "هذا الحساب غير مصرّح له بدخول لوحة الإدارة";
+    if (/unauthorised|invalid login|invalid_credentials|bad password|user not found|email/i.test(m)) return "اسم المستخدم أو كلمة المرور غير صحيحة";
+    if (/cloud_not_configured/i.test(m)) return "الربط السحابي غير مُعدّ في هذه النسخة";
+    if (/Failed to fetch|network|load failed/i.test(m)) return "تعذّر الاتصال بالسيرفر — تحقق من الإنترنت ثم أعد المحاولة";
+    return "تعذّر الدخول: " + m;
+  }
+
+  async function signIn() {
+    if (busy) return;
+    const uEl = $("#gUser"), pEl = $("#gPass"), go = $("#gGo");
+    const u = (uEl && uEl.value || "").trim();
+    const p = pEl && pEl.value || "";
     if (!u || !p) { err("أدخل اسم المستخدم وكلمة المرور"); return; }
-    if (u === USER && p === PASS) { tries = 0; enter("admin", "admin"); return; }
-    tries++;
-    $("#gTries").textContent = "محاولات فاشلة: " + tries;
-    err("اسم المستخدم أو كلمة المرور غير صحيحة");
-    $("#gPass").value = "";
-    try { DB.audit("lock", "security", "محاولة دخول مشرف فاشلة — " + u + " — المحاولة رقم " + tries); } catch (e) {}
-    setTimeout(() => { const g = $("#gPass"); if (g) g.focus(); }, 40);
+    busy = true;
+    clearErr();
+    if (go) { go.disabled = true; go.dataset.label = go.textContent; go.textContent = "جارٍ الاتصال بالسيرفر..."; }
+    try {
+      if (!window.WebCloud) throw new Error("cloud_not_configured");
+      await WebCloud.signIn(u, p);
+      tries = 0;
+      enter("admin", "admin");
+      UI.toast("تم تسجيل الدخول — البيانات متزامنة مع السيرفر", "ok", 3200);
+    } catch (e) {
+      console.error("admin sign-in failed", e);
+      tries++;
+      const t = $("#gTries"); if (t) t.textContent = "محاولات فاشلة: " + tries;
+      err(cloudErr(e));
+      if (pEl) pEl.value = "";
+      try { DB.audit("lock", "security", "محاولة دخول مشرف فاشلة — " + u + " — المحاولة رقم " + tries); } catch (e2) {}
+      setTimeout(() => { const g = $("#gPass"); if (g) g.focus(); }, 40);
+    } finally {
+      busy = false;
+      if (go) { go.disabled = false; if (go.dataset.label) { go.textContent = go.dataset.label; delete go.dataset.label; } }
+    }
   }
 
   /* ---------------- header role chip ---------------- */
@@ -15891,22 +16268,44 @@ const Login = (function () {
     $("#btnLogout").onclick = logout;
   }
 
-  /* ---------------- boot ---------------- */
-  function start() {
+  /* ---------------- boot: restore Supabase session when possible ---------------- */
+  async function start() {
     const s = sess();
-    if (s && s.role === "admin") {
+    const hadLocal = !!(s && s.role === "admin");
+    if (hadLocal) {
       document.body.dataset.role = "admin";
       UI.setRole("admin");
       gate(false);
       UI.go("dash");
-      try { if (!DB.S.settings.setup) setTimeout(setup, 250); } catch (e) {}
+    } else {
+      document.body.dataset.role = "";
+      UI.setRole(null);
+      gate(true);
+      pick();
+    }
+
+    if (window.WebCloud) WebCloud.init();
+    let cloudOK = false;
+    if (window.WebCloud) {
+      try { cloudOK = await WebCloud.resume(); }
+      catch (e) { console.error("cloud resume failed", e); }
+    }
+
+    if (cloudOK) {
       if (DB.S.settings.freshStart) { delete DB.S.settings.freshStart; DB.save(true); }
+      if (hadLocal) { chip(); UI.sysline(); }
+      else enter("admin", "resume");
       return "admin";
     }
-    document.body.dataset.role = "";
-    UI.setRole(null);
-    gate(true);
-    pick();
+
+    if (hadLocal) {
+      drop();
+      document.body.dataset.role = "";
+      UI.setRole(null);
+      gate(true);
+      pick();
+      err("انتهت الجلسة السحابية — سجّل الدخول مرة أخرى");
+    }
     setTimeout(() => { const c = $("#gUser"); if (c && $("#gate") && !$("#gate").classList.contains("off")) c.blur(); }, 60);
     return null;
   }
@@ -16057,6 +16456,14 @@ function seedDemo() {
   UI.tabs();
   UI.sysline();
   DB.on(() => { UI.sysline(); });
+  /* refresh every visible panel when cloud hydration brings new data */
+  window.EETCRefresh = function () {
+    try { UI.go(UI.cur); } catch (e) {}
+    try { Dash.render(); } catch (e) {}
+    try { Scan.render(); } catch (e) {}
+    try { UI.sysline(); } catch (e) {}
+  };
+  if (window.WebCloud) WebCloud.onApplied(window.EETCRefresh);
   /* first paint (runs behind the gate so login feels instant) */
   Scan.render();
   Dash.render();
