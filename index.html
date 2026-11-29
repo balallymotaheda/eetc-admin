@@ -923,6 +923,7 @@ const WebCloud = (function () {
 
   const CFG = window.EETC_CONFIG || {};
   const TOKEN_KEY = "eetc_admin_supabase_session";
+  const MIGRATED_KEY = "eetc_admin_cloud_migrated";
   const COLLECTIONS = [
     { key: "cars",       table: "cars" },
     { key: "drivers",    table: "drivers" },
@@ -963,6 +964,10 @@ const WebCloud = (function () {
     ready = false;
     try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
     setChip("auth");
+  }
+
+  function markMigrated() {
+    try { localStorage.setItem(MIGRATED_KEY, "1"); } catch (e) {}
   }
 
   async function access() {
@@ -1043,8 +1048,20 @@ const WebCloud = (function () {
     if (code) S.sec.code = code;
     S.sec.unlocked = false;
 
+    /* First cloud login: keep records already typed into the old local-only
+       page and upload them. Afterwards the server is the source of truth. */
+    let migrated = false;
+    try { migrated = localStorage.getItem(MIGRATED_KEY) === "1"; } catch (e) {}
+    const migrating = !migrated;
+
     COLLECTIONS.forEach(c => {
-      if (Array.isArray(srv[c.key])) S[c.key] = srv[c.key].slice();
+      const fromServer = Array.isArray(srv[c.key]) ? srv[c.key] : null;
+      if (fromServer && fromServer.length) {
+        S[c.key] = fromServer.slice();
+      } else if (!migrating) {
+        S[c.key] = fromServer ? fromServer.slice() : [];
+      }
+      /* else: keep the local rows so they can be pushed to the cloud */
     });
 
     try { localStorage.setItem(DB.KEY, JSON.stringify(S)); } catch (e) {}
@@ -1052,7 +1069,10 @@ const WebCloud = (function () {
     pushed = {};
     COLLECTIONS.forEach(c => {
       pushed[c.key] = new Map();
-      (S[c.key] || []).forEach(r => { if (r && r.id) pushed[c.key].set(r.id, JSON.stringify(r)); });
+      /* rows kept for migration are deliberately not marked as pushed */
+      if (!migrating) {
+        (S[c.key] || []).forEach(r => { if (r && r.id) pushed[c.key].set(r.id, JSON.stringify(r)); });
+      }
     });
     pushedSettings = JSON.stringify(S.settings || {});
     pushedSecurity = JSON.stringify(S.sec || {});
@@ -1124,7 +1144,7 @@ const WebCloud = (function () {
     if (!ready || applying) return;
     if (pushing) { schedulePush(1200); return; }
     const c = collect();
-    if (!Object.keys(c.patch).length && !Object.keys(c.deletes).length) { setChip("ok"); return; }
+    if (!Object.keys(c.patch).length && !Object.keys(c.deletes).length) { markMigrated(); setChip("ok"); return; }
 
     pushing = true;
     setChip("syncing");
@@ -1141,6 +1161,7 @@ const WebCloud = (function () {
       if (c.patch.settings) pushedSettings = JSON.stringify(c.patch.settings);
       if (c.patch.security) pushedSecurity = JSON.stringify(c.patch.security);
       if (c.patch.meta) pushedMeta = JSON.stringify(c.patch.meta);
+      markMigrated();
       clearTimeout(retryTimer);
       setChip("ok");
     } catch (e) {
